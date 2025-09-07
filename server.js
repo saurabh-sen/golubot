@@ -12,42 +12,161 @@ app.use(helmet());
 app.use(cors());
 app.use(express.json());
 
-// Get client IP address
-const getClientIP = (req) => {
-  const ip = req.headers['x-forwarded-for'] || 
-             req.headers['x-real-ip'] || 
-             req.connection.remoteAddress || 
-             req.socket.remoteAddress ||
-             (req.connection.socket ? req.connection.socket.remoteAddress : null) ||
-             req.ip;
-  
-  // Handle IPv6 localhost (::1) and IPv4 localhost (127.0.0.1)
-  if (ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1') {
-    // For localhost, try to get a public IP or use a fallback
-    return '8.8.8.8'; // Google's public DNS as fallback for testing
+// Get client IP address with IPv6 support
+const getClientIP = async (req) => {
+  // Try multiple headers for better IP detection
+  const ipSources = [
+    req.headers['x-forwarded-for'],
+    req.headers['x-real-ip'],
+    req.headers['x-client-ip'],
+    req.headers['x-forwarded'],
+    req.headers['x-cluster-client-ip'],
+    req.headers['forwarded-for'],
+    req.headers['forwarded'],
+    req.connection?.remoteAddress,
+    req.socket?.remoteAddress,
+    req.connection?.socket?.remoteAddress,
+    req.ip
+  ];
+
+  let ip = null;
+  for (const source of ipSources) {
+    if (source) {
+      ip = source;
+      break;
+    }
+  }
+
+  // Handle localhost addresses
+  if (ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1' || !ip) {
+    // For localhost, try to get the real public IP (IPv6 preferred)
+    try {
+      const response = await axios.get('https://api64.ipify.org?format=json', { timeout: 3000 });
+      return response.data.ip;
+    } catch (error) {
+      console.log('Could not get public IP, using IPv6 fallback');
+      return '2001:4860:4860::8888'; // Google's IPv6 DNS as fallback for testing
+    }
   }
   
   // Extract IP from comma-separated list (x-forwarded-for can contain multiple IPs)
-  return ip ? ip.split(',')[0].trim() : 'unknown';
+  // Take the first IP (original client) from the list
+  const cleanIP = ip.split(',')[0].trim();
+  
+  // Don't remove IPv6 prefix - keep the full IPv6 address
+  return cleanIP;
 };
 
-// Get location data from IP
+// Get location data from IP using multiple services with IPv6 support
 const getLocationFromIP = async (ip) => {
-  try {
-    const response = await axios.get(`http://ip-api.com/json/${ip}`);
-    const data = response.data;
-    
-    // Check if the API returned an error
-    if (data.status === 'fail') {
-      console.error('IP API error:', data.message);
-      throw new Error(data.message || 'Failed to fetch location data');
+  // Check if IP is IPv6
+  const isIPv6 = ip.includes(':');
+  
+  const services = [
+    {
+      name: 'ip-api',
+      url: `http://ip-api.com/json/${ip}`,
+      parser: (data) => ({
+        city: data.city,
+        country: data.country,
+        region: data.regionName,
+        zip: data.zip,
+        lat: data.lat,
+        lon: data.lon,
+        timezone: data.timezone,
+        isp: data.isp,
+        org: data.org,
+        as: data.as,
+        query: data.query,
+        status: data.status,
+        ipVersion: isIPv6 ? 'IPv6' : 'IPv4'
+      })
+    },
+    {
+      name: 'ipapi',
+      url: `https://ipapi.co/${ip}/json/`,
+      parser: (data) => ({
+        city: data.city,
+        country: data.country_name,
+        region: data.region,
+        zip: data.postal,
+        lat: data.latitude,
+        lon: data.longitude,
+        timezone: data.timezone,
+        isp: data.org,
+        org: data.org,
+        as: data.asn,
+        query: ip,
+        status: 'success',
+        ipVersion: isIPv6 ? 'IPv6' : 'IPv4'
+      })
+    },
+    {
+      name: 'ipinfo',
+      url: `https://ipinfo.io/${ip}/json`,
+      parser: (data) => {
+        const [lat, lon] = data.loc ? data.loc.split(',') : [null, null];
+        return {
+          city: data.city,
+          country: data.country,
+          region: data.region,
+          zip: data.postal,
+          lat: lat ? parseFloat(lat) : null,
+          lon: lon ? parseFloat(lon) : null,
+          timezone: data.timezone,
+          isp: data.org,
+          org: data.org,
+          as: data.org,
+          query: ip,
+          status: 'success',
+          ipVersion: isIPv6 ? 'IPv6' : 'IPv4'
+        };
+      }
+    },
+    {
+      name: 'ipgeolocation',
+      url: `https://api.ipgeolocation.io/ipgeo?apiKey=free&ip=${ip}`,
+      parser: (data) => ({
+        city: data.city,
+        country: data.country_name,
+        region: data.state_prov,
+        zip: data.zipcode,
+        lat: data.latitude,
+        lon: data.longitude,
+        timezone: data.time_zone?.name,
+        isp: data.isp,
+        org: data.organization,
+        as: data.asn,
+        query: ip,
+        status: 'success',
+        ipVersion: isIPv6 ? 'IPv6' : 'IPv4'
+      })
     }
-    
-    return data;
-  } catch (error) {
-    console.error('Error fetching location:', error.message);
-    throw new Error('Failed to fetch location data');
+  ];
+
+  // Try each service until one succeeds
+  for (const service of services) {
+    try {
+      console.log(`Trying ${service.name} for ${isIPv6 ? 'IPv6' : 'IPv4'} IP: ${ip}`);
+      const response = await axios.get(service.url, { timeout: 5000 });
+      const data = response.data;
+      
+      // Check if the service returned an error
+      if (data.status === 'fail' || data.error || data.message === 'Invalid IP') {
+        console.log(`${service.name} failed:`, data.message || data.error);
+        continue;
+      }
+      
+      const parsedData = service.parser(data);
+      console.log(`${service.name} succeeded for ${isIPv6 ? 'IPv6' : 'IPv4'} IP: ${ip}`);
+      return parsedData;
+    } catch (error) {
+      console.log(`${service.name} error:`, error.message);
+      continue;
+    }
   }
+  
+  throw new Error('All geolocation services failed');
 };
 
 // Send message to Telegram bot
@@ -60,14 +179,19 @@ const sendToTelegram = async (locationData, ip) => {
     return;
   }
 
+  const isIPv6 = ip.includes(':');
   const message = `
 🌍 New IP Location Tracked
 📍 IP: ${ip}
+🔢 Version: ${locationData.ipVersion || (isIPv6 ? 'IPv6' : 'IPv4')}
 🏙️ City: ${locationData.city || 'Unknown'}
 🏳️ Country: ${locationData.country || 'Unknown'}
-🌐 Region: ${locationData.regionName || 'Unknown'}
+🌐 Region: ${locationData.region || 'Unknown'}
 📮 ZIP: ${locationData.zip || 'Unknown'}
 🌍 Coordinates: ${locationData.lat || 'N/A'}, ${locationData.lon || 'N/A'}
+🕐 Timezone: ${locationData.timezone || 'Unknown'}
+🌐 ISP: ${locationData.isp || 'Unknown'}
+🏢 Organization: ${locationData.org || 'Unknown'}
 🕐 Time: ${new Date().toISOString()}
   `;
 
@@ -86,7 +210,7 @@ const sendToTelegram = async (locationData, ip) => {
 // Main tracking route
 app.get('/', async (req, res) => {
   try {
-    const clientIP = getClientIP(req);
+    const clientIP = await getClientIP(req);
     console.log(`Tracking IP: ${clientIP}`);
     
     // Get location data
@@ -100,14 +224,18 @@ app.get('/', async (req, res) => {
       success: true,
       message: 'Location tracked successfully',
       ip: clientIP,
+      ipVersion: locationData.ipVersion || (clientIP.includes(':') ? 'IPv6' : 'IPv4'),
       location: {
         city: locationData.city,
         country: locationData.country,
-        region: locationData.regionName,
+        region: locationData.region,
         coordinates: {
           lat: locationData.lat,
           lon: locationData.lon
-        }
+        },
+        timezone: locationData.timezone,
+        isp: locationData.isp,
+        org: locationData.org
       }
     });
   } catch (error) {
@@ -133,20 +261,24 @@ app.get('/test/:ip', async (req, res) => {
     await sendToTelegram(locationData, testIP);
     
     // Return response
-    // res.json({
-    //   success: true,
-    //   message: 'Test location tracked successfully',
-    //   ip: testIP,
-    //   location: {
-    //     city: locationData.city,
-    //     country: locationData.country,
-    //     region: locationData.regionName,
-    //     coordinates: {
-    //       lat: locationData.lat,
-    //       lon: locationData.lon
-    //     }
-    //   }
-    // });
+    res.json({
+      success: true,
+      message: 'Test location tracked successfully',
+      ip: testIP,
+      ipVersion: locationData.ipVersion || (testIP.includes(':') ? 'IPv6' : 'IPv4'),
+      location: {
+        city: locationData.city,
+        country: locationData.country,
+        region: locationData.region,
+        coordinates: {
+          lat: locationData.lat,
+          lon: locationData.lon
+        },
+        timezone: locationData.timezone,
+        isp: locationData.isp,
+        org: locationData.org
+      }
+    });
   } catch (error) {
     console.error('Error in test route:', error.message);
     res.status(500).json({
